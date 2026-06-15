@@ -4,6 +4,8 @@ from pathlib import Path
 ML_PRESETS = {
     "min5": "-k 5 -w 11",
     "min7": "-k 7 -w 13",
+    "syn5": "-y -k 5 -p 12",
+    "syn7": "-y -k 7 -p 15",
 }
 
 MINIMAP_PRESETS = {
