@@ -5,3 +5,4 @@ dependencies:
   - pbccs=6.4.0
   - pbsim3=3.0.5
   - samtools=1.9
+  - badread=0.4.2

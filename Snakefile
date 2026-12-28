@@ -1,15 +1,48 @@
 from pathlib import Path
 
+# Threads used by each minimap2 and miniLyndon run. Change it here, or for one run only with
+# snakemake ... --config threads=8   (at the end: what follows --config is read as settings)
+OVERLAP_THREADS = int(config.get("threads", 4))
 
+
+# Settings used on the E. coli and C. elegans datasets, run with each recursive size
 ML_PRESETS = {
-    "min5": "-k 5 -w 11",
-    "min7": "-k 7 -w 13",
+    "min7": "-k 7 -w 13 -a 0.9",
+    "syn7": "-k 7 --sketch open_syncmers --smer 2 -a 0.9",
 }
+
+# For the simulated reads: miniLyndon's own presets (--preset), each with both sketches
+ML_SKETCHES = {
+    "minimizers": "",
+    "syncmers": "--sketch open_syncmers --smer 2",
+}
+
+
+def ml_options(conf):
+    """miniLyndon options for a configuration: "<ML_PRESETS key>|<recursive size>" or
+    "<miniLyndon preset>|<ML_SKETCHES key>"
+    """
+    name, variant = conf.split("|", 1)
+    if name in ML_PRESETS:
+        return f"{ML_PRESETS[name]} --recursive_size {variant}"
+    return f"--preset {name} {ML_SKETCHES[variant]}".strip()
+
 
 MINIMAP_PRESETS = {
     "ONT": "-x ava-ont",
     "PB": "-x ava-pb",
 }
+
+# Reads simulated from the E. coli genome, a separate simulation for each coverage. For each
+# type of reads: the miniLyndon preset and the minimap2 preset made for it.
+SIM_READ_TYPES = {
+    "perfect": {"miniLyndon": "perfect", "minimap2": "PB"},  # pbsim3, without errors
+    "ccs": {"miniLyndon": "hifi", "minimap2": "PB"},  # pbsim3 + ccs: PacBio HiFi
+    "ont": {"miniLyndon": "ont", "minimap2": "ONT"},  # Badread: ONT R10.4.1
+}
+SIM_COVERAGES = [10, 25, 50]
+
+SIM_DATASETS = [f"Ecoli_sim.{tp}.{cov}" for tp in SIM_READ_TYPES for cov in SIM_COVERAGES]
 
 READ_DATASETS = expand(
     "Ecoli_K12_DH10B/{reads}", reads=["Ecoli10", "Ecoli25", "Ecoli50", "Ecoli100"]
@@ -23,7 +56,7 @@ PLAIN_READ_DATASETS = ["Ecoli10", "Ecoli25", "Ecoli50", "Ecoli100"] + expand(
     "Celegans_UNSB01.{type}.{cov}",
     type=["perfect", "ccs"],
     cov=[10, 25, 50],
-)
+) + SIM_DATASETS
 
 TARGETS = (
     expand(
@@ -32,29 +65,29 @@ TARGETS = (
         tp=MINIMAP_PRESETS.keys(),
     )
     + expand(
-        "Results/{dataset}/miniLyndon/{preset}|CFL_ICFL|{comb}|{segment_size}/quast",
+        "Results/{dataset}/miniLyndon/{preset}|{recursive_size}/quast",
         dataset=READ_DATASETS,
         preset=ML_PRESETS.keys(),
-        comb=["NONCOMB"],
-        segment_size=[
-            100,
-            300,
-            500,
-        ],  # Removed -1 since it is not able to find (enough) overlaps w/o cutting the read
+        recursive_size=[25, 50, 100],
     )
-    + expand(
-        "Results/{dataset}/miniLyndon/{preset}|CFL_ICFL_R|{comb}|{recursive_size}/quast",
-        dataset=READ_DATASETS,
-        preset=ML_PRESETS.keys(),
-        comb=["NONCOMB"],
-        recursive_size=[10, 25, 50],
-    )
+    + [
+        f"Results/Ecoli_sim/{ds}/{tool}/{conf}/quast"
+        for ds in SIM_DATASETS
+        for tool, conf in (
+            [("minimap2", SIM_READ_TYPES[ds.split(".")[1]]["minimap2"])]
+            + [
+                ("miniLyndon", f'{SIM_READ_TYPES[ds.split(".")[1]]["miniLyndon"]}|{sk}')
+                for sk in ML_SKETCHES
+            ]
+        )
+    ]
 )
 
 ALL_REPORTS = ["multiqc/all.html"] + expand(
     "multiqc/{dataset}/report.html",
     dataset=(
-        ["Ecoli_K12_DH10B", "Celegans_UNSB01"]
+        ["Ecoli_K12_DH10B", "Celegans_UNSB01", "Ecoli_sim"]
+        + expand("Ecoli_sim/{reads}", reads=SIM_DATASETS)
         + expand(
             "Ecoli_K12_DH10B/{reads}",
             reads=["Ecoli10", "Ecoli25", "Ecoli50", "Ecoli100"],
@@ -140,6 +173,17 @@ rule gunzip_ref_genome:
         "gunzip -k {input}"
 
 
+# A copy with another name: gunzip_ref_genome treats the unpacked genome as temporary, so it
+# must never be used on Ecoli_K12_DH10B.fa, which is the original
+rule copy_ecoli_genome:
+    input:
+        "Genomes/Ecoli_K12_DH10B.fa",
+    output:
+        "Genomes/Ecoli_sim.fa.gz",
+    shell:
+        "gzip -c {input} > {output}"
+
+
 rule download_celegans_genome:
     output:
         genome="Genomes/Celegans_UNSB01.fa.gz",
@@ -168,7 +212,7 @@ rule simulate_reads:
         passnum=20,
         prefix=lambda wildcards, output: output[0] + "/S",
     conda:
-        "envs/pbsim3.yml"
+        "envs/simulation.yml"
     shell:
         """
         pbsim --strategy wgs --method qshmm --qshmm ${{CONDA_PREFIX}}/data/QSHMM-RSII.model --genome <( zcat -f {input.genome} ) --depth {wildcards.depth} --pass-num {params.passnum} --seed {params.seed} --length-mean {params.lmean} --length-sd {params.lsd} --prefix {params.prefix} 2> {log.pbsim};
@@ -197,11 +241,31 @@ rule simulate_ccs_reads:
     log:
         ccs="Reads/{genome}.ccs.{depth}.log",
     conda:
-        "envs/pbsim3.yml"
+        "envs/simulation.yml"
     threads: 8
     shell:
         """
         ccs --all --log-level INFO -j {threads} {input.bam} {output.reads} 2> {log.ccs}
+        """
+
+
+rule simulate_ont_reads:
+    input:
+        genome="Genomes/{genome}.fa.gz",
+    output:
+        reads="Reads/{genome}.ont.{depth}.fq.gz",
+    log:
+        "Reads/{genome}.ont.{depth}.log",
+    params:
+        seed=250323,
+        identity="98.5,99.5,1",  # mean, max, stdev of the read accuracy (%): R10.4.1 simplex
+    conda:
+        "envs/simulation.yml"
+    shell:
+        """
+        badread simulate --reference {input.genome} --quantity {wildcards.depth}x --seed {params.seed} \
+            --error_model nanopore2023 --qscore_model nanopore2023 --identity {params.identity} \
+            2> {log} | gzip > {output.reads}
         """
 
 
@@ -228,48 +292,35 @@ rule fq2fa:
 
 
 rule compile_miniLyndon:
+    input:
+        "miniLyndon/makefile",
+        sorted(str(p) for p in Path("miniLyndon").glob("*/*.[ch]")),
     output:
-        bin_fingerprint="miniLyndon/bin/fingerprint",
-        bin_minimizer_demo="miniLyndon/bin/minimizer_demo",
-        bin_postprocessing="miniLyndon/bin/postprocessing",
+        bin="miniLyndon/bin/minimizer_demo",
     conda:
         "envs/compilation-miniLyndon.yml"
     shell:
         """
-        make -C ./miniLyndon/ -j {threads}
+        make -B -C ./miniLyndon/ -j {threads}
         """
 
 
 rule miniLyndon:
     input:
-        bin_fingerprint="miniLyndon/bin/fingerprint",
-        bin_minimizer_demo="miniLyndon/bin/minimizer_demo",
-        bin_postprocessing="miniLyndon/bin/postprocessing",
+        bin="miniLyndon/bin/minimizer_demo",
         fa="Reads/{read}.fa",
     output:
-        paf="Results/{reference}/{read}/miniLyndon/{preset}|{factorization}|{comb}|{size}.paf",
+        paf="Results/{reference}/{read}/miniLyndon/{conf}.paf",
     log:
-        "Results/{reference}/{read}/miniLyndon/{preset}|{factorization}|{comb}|{size}.log",
+        "Results/{reference}/{read}/miniLyndon/{conf}.log",
     benchmark:
-        "Results/{reference}/{read}/miniLyndon/{preset}|{factorization}|{comb}|{size}.tsv"
+        "Results/{reference}/{read}/miniLyndon/{conf}.tsv"
     params:
-        segment_recursive_size=lambda wildcards: (
-            "-s " + wildcards.size
-            if wildcards.factorization == "CFL_ICFL"
-            else "-r " + wildcards.size
-        ),
-        comb_value=lambda wildcards: 1 if wildcards.comb == "COMB" else 0,
-        preset_params=lambda wildcards: ML_PRESETS[wildcards.preset],
-        prefix=lambda wildcards, input: subpath(input.fa, parent=True) + "/",
-        read_file_name=lambda wildcards, input: subpath(input.fa, basename=True),
-    threads: 4
+        options=lambda wildcards: ml_options(wildcards.conf),
+    threads: OVERLAP_THREADS
     shell:
         """
-        {{
-            {input.bin_fingerprint} -f "{wildcards.factorization}" -p "{params.prefix}" -a "{params.read_file_name}" -n {threads} {params.segment_recursive_size} -c {params.comb_value} | \
-            {input.bin_minimizer_demo} -t {threads} {params.preset_params} | \
-            {input.bin_postprocessing} "{input.fa}" > "{output.paf}" ;
-        }} &> "{log}"
+        {input.bin} -p -t {threads} {params.options} "{input.fa}" > "{output.paf}" 2> "{log}"
         """
 
 
@@ -284,7 +335,7 @@ rule minimap:
         "Results/{reference}/{read}/minimap2/{tp}.tsv"
     params:
         read_type=lambda wildcards: MINIMAP_PRESETS[wildcards.tp],
-    threads: 4
+    threads: OVERLAP_THREADS
     conda:
         "envs/minimap2.yml"
     shell:

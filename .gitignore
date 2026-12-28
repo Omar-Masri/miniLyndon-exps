@@ -39,3 +39,12 @@
 /Reads/all-stats.csv
 /local-env
 /.snakemake
+/Genomes/Ecoli_sim.fa.gz
+/Genomes/Ecoli_sim.fa
+/Reads/Ecoli_sim
+/Reads/Ecoli_sim.*
+/Reads/error_models
+/error_sweep/Reads
+/error_sweep/Results
+/error_sweep/.snakemake
+__pycache__/

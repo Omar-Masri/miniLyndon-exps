@@ -1,0 +1,213 @@
+# How miniLyndon and minimap2 get worse as the error rate rises, for each type of error.
+#
+# Reads simulated with Badread from the E. coli genome, with only one type of error at a time
+# (substitutions, insertions or deletions) at a fixed rate, and nothing else: no adapters,
+# junk, chimeras or glitches. Each point is repeated with several seeds.
+#
+# Run from this folder:  snakemake --sdm=conda --cores=16
+# The results are in results.tsv, the plots in plots/.
+
+from pathlib import Path
+
+GENOME = "../Genomes/Ecoli_K12_DH10B.fa"
+
+ERROR_TYPES = {"sub": "1 0 0", "ins": "0 1 0", "del": "0 0 1"}  # weights for make_error_model.py
+RATES = [25, 50, 100, 200, 300, 500]  # hundredths of a percent: 0.25% ... 5%
+SEEDS = [1, 2, 3, 4, 5]
+COVERAGE = 25
+READ_LENGTH = "20700,2500"  # mean and stdev, as the pbsim3 reads of the main workflow
+
+# Threads used by each minimap2 and miniLyndon run. Change it here, or for one run only with
+# snakemake ... --config threads=8   (at the end: what follows --config is read as settings)
+OVERLAP_THREADS = int(config.get("threads", 4))
+
+# tool -> configuration -> options
+TOOLS = {
+    "minimap2": {"PB": "-x ava-pb"},
+    "miniLyndon": {"perfect": "--preset perfect", "hifi": "--preset hifi", "ont": "--preset ont"},
+}
+
+# reads named "<error type>-<rate>-<seed>"; the reads without errors are "none-0-<seed>"
+READS = [f"none-0-{seed}" for seed in SEEDS] + [
+    f"{error_type}-{rate}-{seed}" for error_type in ERROR_TYPES for rate in RATES for seed in SEEDS
+]
+RUNS = [f"{reads}/{tool}/{conf}" for reads in READS for tool in TOOLS for conf in TOOLS[tool]]
+
+
+wildcard_constraints:
+    error_type="none|" + "|".join(ERROR_TYPES),
+    rate=r"\d+",
+    seed=r"\d+",
+    tool="|".join(TOOLS),
+    reads=r"[a-z]+-\d+-\d+",
+    conf=r"\w+",
+
+
+rule all:
+    input:
+        "results.tsv",
+        "plots/error_sweep.pdf",
+
+
+rule plot:
+    input:
+        "results.tsv",
+    output:
+        "plots/error_sweep.pdf",
+    conda:
+        "../envs/plot.yml"
+    shell:
+        "python3 ../scripts/plot_error_sweep.py {input} plots"
+
+
+rule collect:
+    input:
+        expand("Results/{run}.scores.tsv", run=RUNS),
+        expand("Results/{run}/quast", run=RUNS),
+    output:
+        "results.tsv",
+    params:
+        runs=" ".join(RUNS),
+    shell:
+        "python3 ../scripts/collect_error_sweep.py Results {params.runs} > {output}"
+
+
+rule error_model:
+    output:
+        "Reads/models/{error_type}.model",
+    params:
+        weights=lambda wildcards: ERROR_TYPES[wildcards.error_type],
+    shell:
+        "python3 ../scripts/make_error_model.py {params.weights} > {output}"
+
+
+# Every read has exactly the chosen error rate (Badread's constant identity: mean = max)
+rule simulate:
+    input:
+        genome=GENOME,
+        model=lambda wildcards: (
+            [] if wildcards.error_type == "none" else f"Reads/models/{wildcards.error_type}.model"
+        ),
+    output:
+        reads="Reads/{error_type}-{rate}-{seed}.fa",
+    log:
+        "Reads/{error_type}-{rate}-{seed}.log",
+    params:
+        identity=lambda wildcards: f"{100 - int(wildcards.rate) / 100:g}",
+        model=lambda wildcards, input: input.model if input.model else "random",
+        seed=lambda wildcards: 1000 + int(wildcards.seed),
+    conda:
+        "../envs/simulation.yml"
+    shell:
+        """
+        badread simulate --reference {input.genome} --quantity {COVERAGE}x --seed {params.seed} \
+            --length {READ_LENGTH} --identity {params.identity},{params.identity},0 \
+            --error_model {params.model} --qscore_model ideal \
+            --glitches 0,0,0 --junk_reads 0 --random_reads 0 --chimeras 0 \
+            --start_adapter 0,0 --end_adapter 0,0 2> {log} |
+        awk '(NR % 4 == 1) {{ print }} (NR % 4 == 2) {{ print }}' | sed 's/^@/>/' > {output.reads}
+        """
+
+
+rule compile_miniLyndon:
+    input:
+        "../miniLyndon/makefile",
+        sorted(str(p) for p in Path("../miniLyndon").glob("*/*.[ch]")),
+    output:
+        bin="../miniLyndon/bin/minimizer_demo",
+    conda:
+        "../envs/compilation-miniLyndon.yml"
+    shell:
+        "make -B -C ../miniLyndon/ -j {threads}"
+
+
+rule miniLyndon:
+    input:
+        bin="../miniLyndon/bin/minimizer_demo",
+        fa="Reads/{reads}.fa",
+    output:
+        paf="Results/{reads}/miniLyndon/{conf}.paf",
+    log:
+        "Results/{reads}/miniLyndon/{conf}.log",
+    benchmark:
+        "Results/{reads}/miniLyndon/{conf}.tsv"
+    params:
+        options=lambda wildcards: TOOLS["miniLyndon"][wildcards.conf],
+    threads: OVERLAP_THREADS
+    shell:
+        """
+        {input.bin} -p -t {threads} {params.options} "{input.fa}" > "{output.paf}" 2> "{log}"
+        """
+
+
+rule minimap:
+    input:
+        "Reads/{reads}.fa",
+    output:
+        paf="Results/{reads}/minimap2/{conf}.paf",
+    log:
+        "Results/{reads}/minimap2/{conf}.log",
+    benchmark:
+        "Results/{reads}/minimap2/{conf}.tsv"
+    params:
+        options=lambda wildcards: TOOLS["minimap2"][wildcards.conf],
+    threads: OVERLAP_THREADS
+    conda:
+        "../envs/minimap2.yml"
+    shell:
+        """
+        minimap2 {params.options} -t {threads} "{input}" "{input}" > "{output.paf}" 2> "{log}"
+        """
+
+
+rule eval_overlaps:
+    input:
+        reads="Reads/{reads}.fa",
+        paf="Results/{reads}/{tool}/{conf}.paf",
+        genome=GENOME,
+    output:
+        "Results/{reads}/{tool}/{conf}.scores.tsv",
+    shell:
+        "python3 ../scripts/eval_overlaps.py {input.reads} {input.paf} {input.genome} > {output}"
+
+
+rule miniasm:
+    input:
+        reads="Reads/{reads}.fa",
+        paf="Results/{reads}/{tool}/{conf}.paf",
+    output:
+        gfa="Results/{reads}/{tool}/{conf}/miniasm_graph.gfa",
+        fa="Results/{reads}/{tool}/{conf}/miniasm_asm.fa",
+    log:
+        "Results/{reads}/{tool}/{conf}/miniasm.log",
+    conda:
+        "../envs/miniasm.yml"
+    shell:
+        """
+        miniasm -f "{input.reads}" "{input.paf}" > "{output.gfa}" 2> "{log}" &&
+        awk '/^S/{{print \">\" $2 \"\\n\" $3}}' "{output.gfa}" | fold > "{output.fa}"
+        """
+
+
+rule quast:
+    input:
+        genome=GENOME,
+        fa="Results/{reads}/{tool}/{conf}/miniasm_asm.fa",
+    output:
+        folder=directory("Results/{reads}/{tool}/{conf}/quast"),
+    log:
+        "Results/{reads}/{tool}/{conf}/quast.log",
+    conda:
+        "../envs/quast.yml"
+    shell:
+        # QUAST stops with an error when no contig is at least 500 bases long (it can happen at
+        # high error rates): then the assembly is recorded as empty
+        """
+        if awk '/^>/ {{ if (n >= 500) ok = 1; n = 0; next }} {{ n += length($0) }} END {{ exit !(ok || n >= 500) }}' "{input.fa}"; then
+            quast --threads {threads} "{input.fa}" -r "{input.genome}" -o "{output.folder}" &> "{log}"
+        else
+            mkdir -p "{output.folder}"
+            echo "no contig of at least 500 bases, QUAST not run" > "{log}"
+            printf '# contigs (>= 0 bp)\t0\nNG50\t-\nNGA50\t-\nGenome fraction (%%)\t0\n# misassemblies\t0\n' > "{output.folder}/report.tsv"
+        fi
+        """

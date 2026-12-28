@@ -3,3 +3,4 @@ channels:
   - bioconda
 dependencies:
   - quast=5.3.0
+  - python<3.12  # quast 5.3.0 needs distutils, removed in Python 3.12
