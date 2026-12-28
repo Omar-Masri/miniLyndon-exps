@@ -24,18 +24,18 @@ snakemake --sdm=conda --cores=4                    # everything
 snakemake --sdm=conda --cores=4 multiqc_all        # reports, in multiqc/
 ```
 
-**Simulated E. coli reads** (perfect, HiFi and ONT at 10, 25 and 50x), without C. elegans:
+**Simulated reads** (perfect, HiFi and ONT at 10, 25 and 50x) from E. coli and C. elegans:
 
 ```sh
 # 1. the reads: many cores, nothing is timed here
-snakemake --sdm=conda --cores=16 Reads/Ecoli_sim.{perfect,ccs,ont}.{10,25,50}.fa
+snakemake --sdm=conda --cores=16 --keep-going sim_reads
 
 # 2. overlaps and assemblies: --cores equal to the threads of one run, for fair times
-snakemake --sdm=conda --cores=4 --keep-going \
-  Results/Ecoli_sim/Ecoli_sim.perfect.{10,25,50}/{minimap2/PB,miniLyndon/perfect"|"minimizers,miniLyndon/perfect"|"syncmers}/quast \
-  Results/Ecoli_sim/Ecoli_sim.ccs.{10,25,50}/{minimap2/PB,miniLyndon/hifi"|"minimizers,miniLyndon/hifi"|"syncmers}/quast \
-  Results/Ecoli_sim/Ecoli_sim.ont.{10,25,50}/{minimap2/ONT,miniLyndon/ont"|"minimizers,miniLyndon/ont"|"syncmers}/quast
+snakemake --sdm=conda --cores=4 --keep-going sim
 ```
+
+For one genome only, add `--config genomes=Ecoli_sim` (or `genomes=Celegans_UNSB01`) at the **end**.
+C. elegans is much heavier: about 250 GB for its HiFi reads, and hours of Badread for the ONT ones.
 
 **Error sweep** (how quality falls as the error rate rises, for substitutions, insertions and deletions,
 on E. coli; small enough to run locally):
@@ -50,7 +50,8 @@ already installed by the main workflow. Error types, rates, seeds and tools are 
 `error_sweep/Snakefile`.
 
 **Threads**: each minimap2 and miniLyndon run uses `OVERLAP_THREADS` (4) threads, set at the top of the
-Snakefile. To change it for one run only, add `--config threads=8` at the **end** of the command (anything after it
+Snakefile. To change it for one run only, add `--config threads=8` (both settings can go together:
+`--config genomes=Ecoli_sim threads=8`) at the **end** of the command (anything after it
 is read as a setting), and use the same number for `--cores`
 if you want fair times.
 

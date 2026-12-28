@@ -5,7 +5,7 @@ from pathlib import Path
 OVERLAP_THREADS = int(config.get("threads", 4))
 
 
-# Settings used on the E. coli and C. elegans datasets, run with each recursive size
+# Settings used on the original E. coli reads (Ecoli_K12_DH10B), run with each recursive size
 ML_PRESETS = {
     "min7": "-k 7 -w 13 -a 0.9",
     "syn7": "-k 7 --sketch open_syncmers --smer 2 -a 0.9",
@@ -33,8 +33,11 @@ MINIMAP_PRESETS = {
     "PB": "-x ava-pb",
 }
 
-# Reads simulated from the E. coli genome, a separate simulation for each coverage. For each
-# type of reads: the miniLyndon preset and the minimap2 preset made for it.
+# Reads simulated from a genome, a separate simulation for each coverage: perfect and HiFi with
+# pbsim3 (+ ccs), ONT with Badread. For each type of reads: the miniLyndon preset and the minimap2
+# preset made for it.
+# Both by default; for only one: snakemake ... --config genomes=Ecoli_sim (at the end)
+SIM_GENOMES = config.get("genomes", "Ecoli_sim,Celegans_UNSB01").split(",")
 SIM_READ_TYPES = {
     "perfect": {"miniLyndon": "perfect", "minimap2": "PB"},  # pbsim3, without errors
     "ccs": {"miniLyndon": "hifi", "minimap2": "PB"},  # pbsim3 + ccs: PacBio HiFi
@@ -42,21 +45,27 @@ SIM_READ_TYPES = {
 }
 SIM_COVERAGES = [10, 25, 50]
 
-SIM_DATASETS = [f"Ecoli_sim.{tp}.{cov}" for tp in SIM_READ_TYPES for cov in SIM_COVERAGES]
+SIM_DATASETS = [
+    f"{genome}.{tp}.{cov}" for genome in SIM_GENOMES for tp in SIM_READ_TYPES for cov in SIM_COVERAGES
+]
 
+# The E. coli reads of the original experiments, run with each setting and recursive size
 READ_DATASETS = expand(
     "Ecoli_K12_DH10B/{reads}", reads=["Ecoli10", "Ecoli25", "Ecoli50", "Ecoli100"]
-) + expand(
-    "Celegans_UNSB01/Celegans_UNSB01.{type}.{cov}",
-    type=["perfect", "ccs"],
-    cov=[10, 25, 50],
 )
 
-PLAIN_READ_DATASETS = ["Ecoli10", "Ecoli25", "Ecoli50", "Ecoli100"] + expand(
-    "Celegans_UNSB01.{type}.{cov}",
-    type=["perfect", "ccs"],
-    cov=[10, 25, 50],
-) + SIM_DATASETS
+PLAIN_READ_DATASETS = ["Ecoli10", "Ecoli25", "Ecoli50", "Ecoli100"] + SIM_DATASETS
+
+
+def sim_targets(ds):
+    """minimap2 and miniLyndon runs of a simulated dataset "<genome>.<type>.<coverage>"
+    """
+    genome, tp, _ = ds.split(".")
+    tools = SIM_READ_TYPES[tp]
+    return [f"Results/{genome}/{ds}/minimap2/{tools['minimap2']}/quast"] + [
+        f"Results/{genome}/{ds}/miniLyndon/{tools['miniLyndon']}|{sk}/quast" for sk in ML_SKETCHES
+    ]
+
 
 TARGETS = (
     expand(
@@ -70,41 +79,34 @@ TARGETS = (
         preset=ML_PRESETS.keys(),
         recursive_size=[25, 50, 100],
     )
-    + [
-        f"Results/Ecoli_sim/{ds}/{tool}/{conf}/quast"
-        for ds in SIM_DATASETS
-        for tool, conf in (
-            [("minimap2", SIM_READ_TYPES[ds.split(".")[1]]["minimap2"])]
-            + [
-                ("miniLyndon", f'{SIM_READ_TYPES[ds.split(".")[1]]["miniLyndon"]}|{sk}')
-                for sk in ML_SKETCHES
-            ]
-        )
-    ]
+    + [target for ds in SIM_DATASETS for target in sim_targets(ds)]
 )
 
 ALL_REPORTS = ["multiqc/all.html"] + expand(
     "multiqc/{dataset}/report.html",
     dataset=(
-        ["Ecoli_K12_DH10B", "Celegans_UNSB01", "Ecoli_sim"]
-        + expand("Ecoli_sim/{reads}", reads=SIM_DATASETS)
-        + expand(
-            "Ecoli_K12_DH10B/{reads}",
-            reads=["Ecoli10", "Ecoli25", "Ecoli50", "Ecoli100"],
-        )
-        + expand("Celegans_UNSB01/Celegans_UNSB01.{type}", type=["perfect", "ccs"])
-        + expand(
-            "Celegans_UNSB01/Celegans_UNSB01.{type}.{cov}",
-            type=["perfect", "ccs"],
-            cov=[10, 25, 50],
-        )
+        ["Ecoli_K12_DH10B"]
+        + READ_DATASETS
+        + SIM_GENOMES
+        + expand("{genome}/{genome}.{type}", genome=SIM_GENOMES, type=SIM_READ_TYPES)
+        + [f"{ds.split('.')[0]}/{ds}" for ds in SIM_DATASETS]
     ),
 )
-
 
 rule run:
     input:
         TARGETS,
+
+
+# The simulated datasets only: first their reads, then their overlaps and assemblies
+rule sim_reads:
+    input:
+        [f"Reads/{ds}.fa" for ds in SIM_DATASETS],
+
+
+rule sim:
+    input:
+        [target for ds in SIM_DATASETS for target in sim_targets(ds)],
 
 
 rule multiqc_all:
@@ -149,10 +151,10 @@ rule multiqc:
 
 rule multiqc_dataset:
     input:
+        # only the runs of this workflow, not every old result left in Results/
+        # (a name followed by / or ., so that Ecoli10 doesn't also take Ecoli100)
         targets=lambda wildcards: [
-            str(p)
-            for p in Path("Results").glob("**/quast")
-            if str(p).startswith("Results/" + wildcards.dataset)
+            t for t in TARGETS if t.startswith(tuple(f"Results/{wildcards.dataset}{c}" for c in "/."))
         ],
     output:
         html="multiqc/{dataset}/report.html",
@@ -200,8 +202,9 @@ rule simulate_reads:
         genome="Genomes/{genome}.fa.gz",
     output:
         prefix=directory("Reads/{genome}/depth_{depth}"),
-        bam="Reads/{genome}/depth_{depth}/reads.bam",
-        maf="Reads/{genome}/depth_{depth}/reads.maf.gz",
+        # only needed to make the HiFi (bam) and perfect (maf) reads: deleted once both are made
+        bam=temp("Reads/{genome}/depth_{depth}/reads.bam"),
+        maf=temp("Reads/{genome}/depth_{depth}/reads.maf.gz"),
     log:
         pbsim="Reads/{genome}/depth_{depth}/pbsim.log",
         samtools="Reads/{genome}/depth_{depth}/samtools.log",
