@@ -194,7 +194,12 @@ rule download_celegans_genome:
     log:
         "Genomes/Celegans_UNSB01.wget.log",
     shell:
-        "wget -O {output.genome} -o {log} {params.url}"
+        # retries if the connection drops; gzip -t fails on a truncated download
+        """
+        curl -fSL --retry 10 --retry-delay 30 --retry-all-errors -C - \
+            -o {output.genome} {params.url} 2> {log} &&
+        gzip -t {output.genome} 2>> {log}
+        """
 
 
 rule simulate_reads:
