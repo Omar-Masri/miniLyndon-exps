@@ -35,7 +35,8 @@ snakemake --sdm=conda --cores=4 --keep-going sim
 ```
 
 For one genome only, add `--config genomes=Ecoli_sim` (or `genomes=Celegans_UNSB01`) at the **end**.
-C. elegans is much heavier: about 250 GB for its HiFi reads, and hours of Badread for the ONT ones.
+C. elegans is much heavier: about 250 GB for its HiFi reads while they are made, and many hours of
+simulation (Badread is single-threaded). Each ccs job uses 12 threads (`--config ccs_threads=N`).
 
 **Error sweep** (how quality falls as the error rate rises, for substitutions, insertions and deletions,
 on E. coli; small enough to run locally):

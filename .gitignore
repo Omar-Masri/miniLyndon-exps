@@ -4,6 +4,7 @@
 /Results
 /multiqc
 /Reads/Celegans_UNSB01
+/Reads/Celegans_UNSB01.*
 /Reads/Celegans_UNSB01.ccs.10.ccs_report.txt
 /Reads/Celegans_UNSB01.ccs.10.fa
 /Reads/Celegans_UNSB01.ccs.10.fq.gz

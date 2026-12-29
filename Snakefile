@@ -4,6 +4,9 @@ from pathlib import Path
 # snakemake ... --config threads=8   (at the end: what follows --config is read as settings)
 OVERLAP_THREADS = int(config.get("threads", 4))
 
+# Threads of each ccs job (HiFi reads): only speed, nothing measured. Snakemake lowers it to --cores
+CCS_THREADS = int(config.get("ccs_threads", 12))
+
 
 # Settings used on the original E. coli reads (Ecoli_K12_DH10B), run with each recursive size
 ML_PRESETS = {
@@ -250,7 +253,7 @@ rule simulate_ccs_reads:
         ccs="Reads/{genome}.ccs.{depth}.log",
     conda:
         "envs/simulation.yml"
-    threads: 8
+    threads: CCS_THREADS
     shell:
         """
         ccs --all --log-level INFO -j {threads} {input.bam} {output.reads} 2> {log.ccs}
